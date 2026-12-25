@@ -9,16 +9,20 @@ import dataclasses
 import shlex
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Optional
 
 import argh
+from ebooklib import epub
 from loguru import logger
 
+from .book import BookInfo, epub_info, pdf_info, read_text
 from .get_model import DEFAULT_VOICE, load_piper_voice
 from .get_toc import get_toc_epub, get_toc_pdf, get_toc_txt
 from .outpath_generator import gen_outpath
 from .pipeline import convert_text
+from .remote import remote_tts
 from .types import RunArgs, RunMode, TOCStrat, page_char
 
 # --------------------------- subprocess utils ---------------------------
@@ -70,31 +74,28 @@ def _maybe_strip_pdf(args: RunArgs) -> RunArgs:
 
 # --------------------------- generator selection ------------------------
 
-def get_chunk_generator(args: RunArgs, infile: Path):
-    """Decide how to produce TTSTrack chunks for the input file."""
+@contextmanager
+def open_book(args: RunArgs, source: Path):
+    """Keep temporary conversions alive while consuming the original track iterator."""
+    infile = Path(args.infile)
     suffix = _coerce_suffix(infile)
-
-    if suffix == "pdf":
-        return get_toc_pdf(args)
-
-    if suffix == "epub":
-        return get_toc_epub(args)
-
     if suffix == "txt":
-        text = infile.read_text(encoding="utf-8", errors="replace")
-        return get_toc_txt(text)
+        info, body = read_text(infile)
+        yield info, get_toc_txt(body)
+    elif suffix == "pdf":
+        yield pdf_info(source), get_toc_pdf(args)
+    elif suffix == "epub":
+        book = epub.read_epub(str(infile), options={"ignore_ncx": True})
+        yield epub_info(source, book), get_toc_epub(args, book)
+    elif suffix in {"azw3", "mobi", "djvu"}:
+        with tempfile.TemporaryDirectory(prefix="e2a.") as tempdir:
+            converted = Path(tempdir) / f"{infile.stem}.epub"
+            run(["ebook-convert", str(infile), str(converted)])
+            with open_book(dataclasses.replace(args, infile=str(converted)), source) as result:
+                yield result
+    else:
+        raise ValueError(f"No chunk generator for '*.{suffix}' files.")
 
-    if suffix in {"azw3", "mobi", "djvu"}:
-        def converted_generator():
-            with tempfile.TemporaryDirectory(prefix="e2a.") as tempdir:
-                converted = Path(tempdir) / f"{infile.stem}.epub"
-                run(["ebook-convert", str(infile), str(converted)])
-                args0 = dataclasses.replace(args, infile=str(converted))
-                yield from get_toc_epub(args0)
-
-        return converted_generator()
-
-    raise ValueError(f"No chunk generator for '*.{suffix}' files.")
 
 # --------------------------- outpath helpers ----------------------------
 
@@ -120,13 +121,14 @@ def plain_outfile(base_outpath: Optional[Path], infile: Path) -> Path:
 
 # --------------------------- core operations ----------------------------
 
-def write_toc_text(outfile: Path, toc: Iterable) -> None:
+def write_toc_text(outfile: Path, toc: Iterable, info: BookInfo) -> None:
     """
     Stream TOC chunks to disk with page separators, avoiding big in-memory strings.
     """
     outfile.parent.mkdir(parents=True, exist_ok=True)
 
     with outfile.open("w", encoding="utf-8") as fp:
+        fp.write(info.header())
         for i, toc_item in enumerate(toc):
             logger.info("{:4}: {}", i, getattr(toc_item, "title", str(toc_item)))
             page_txt = (getattr(toc_item, "text", "") or "").strip()
@@ -163,20 +165,23 @@ def split_txt(
 
     runargs = _maybe_strip_pdf(runargs)
 
-    chunk_gen = get_chunk_generator(runargs, Path(runargs.infile))
     outfile = plain_outfile(out_root, Path(runargs.infile))
 
     logger.info("Writing text to {}", outfile)
-    write_toc_text(outfile, chunk_gen)
+    with open_book(runargs, src) as (info, tracks):
+        write_toc_text(outfile, tracks, info)
     logger.success("Done: {}", outfile)
 
 
 
+@argh.arg("-r", "--rm-linearization")
+@argh.arg("--remote", help="Synthesize over SSH on HOST and download the album")
 def tts(
     infile: str,
     *,
     outpath: Optional[str] = None,
     voice: str = DEFAULT_VOICE,
+    remote: Optional[str] = None,
     toc_strat: TOCStrat = TOCStrat.DEFAULT,
     unspace: bool = False,
     run_mode: RunMode = RunMode.NORMAL,
@@ -197,33 +202,37 @@ def tts(
         rm_linearization=rm_linearization,
     )
 
+    if remote is not None:
+        if run_mode != RunMode.NORMAL:
+            raise ValueError("--remote is only available for synthesis")
+        return str(remote_tts(remote, src, out_root, voice, unspace, rm_linearization))
+
     runargs = _maybe_strip_pdf(runargs)
+    with open_book(runargs, src) as (info, tracks):
+        if runargs.run_mode != RunMode.NORMAL:
+            for i, toc_item in enumerate(tracks):
+                if runargs.run_mode == "name":
+                    print(f"{i:4}: {toc_item}")
+                    continue
+                if runargs.run_mode == "full":
+                    print("#####################################################")
+                    print(f"{i:4}: {toc_item.title}")
+                    print("#####################################################")
+                    print((toc_item.text or "").strip())
+                    print("#####################################################")
+            return None
 
-    # Print-only / debug modes
-    if runargs.run_mode != RunMode.NORMAL:
-        toc = get_chunk_generator(runargs, Path(runargs.infile))
-        for i, toc_item in enumerate(toc):
-            if runargs.run_mode == "name":
-                print(f"{i:4}: {toc_item}")
-                continue
-            if runargs.run_mode == "full":
-                print("#####################################################")
-                print(f"{i:4}: {toc_item.title}")
-                print("#####################################################")
-                print((toc_item.text or "").strip())
-                print("#####################################################")
-        return None
-
-    album, final_outdir = ensure_outdir(out_root, Path(runargs.infile))
-    chunk_gen = get_chunk_generator(runargs, Path(runargs.infile))
-    piper_voice = load_piper_voice(voice)
-    convert_text(
-        chunk_gen,
-        str(final_outdir),
-        album,
-        piper_voice,
-        bitrate_kbps=64
-    )
+        album, final_outdir = ensure_outdir(out_root, Path(runargs.infile))
+        piper_voice = load_piper_voice(voice)
+        convert_text(
+            tracks,
+            str(final_outdir),
+            album,
+            piper_voice,
+            book=info,
+            voice_name=voice,
+            bitrate_kbps=64,
+        )
 
     logger.success("Audio written to {}", final_outdir)
     return str(final_outdir)

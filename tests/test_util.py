@@ -1,13 +1,12 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Created on 2026-06-18T20:37:13-04:00
+from pathlib import Path
 
-@author: nate
-"""
+from nate_e2a.outpath_generator import gen_outpath
 
-import nate_e2a
 
-def test_replace_me():
-    nate_e2a.util.replace_me()
-    assert not False is True
+def test_filename_tags_survive_a_directory_collision(tmp_path):
+    # The directory gets a suffix on repeated runs. The album/artist never do.
+    name = "René's Book -- 2022 -- 9780192803207.txt"
+    album, folder = gen_outpath(tmp_path, name)
+    assert album == "ReneSBook"
+    Path(folder).mkdir()
+    assert gen_outpath(tmp_path, name) == (album, folder + "-2")
