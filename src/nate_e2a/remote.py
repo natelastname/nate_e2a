@@ -14,6 +14,53 @@ from loguru import logger
 from .outpath_generator import _dedupe_path
 
 
+class RemoteHostError(ValueError):
+    """Invalid SSH destination."""
+
+
+class RemoteSetupError(RuntimeError):
+    """The worker could not prepare for synthesis."""
+
+
+# Each SSH command starts a fresh shell. Keep its PATH first and expand uv's
+# user bin directories on the worker, without sourcing interactive shell files.
+_WORKER_PATH = (
+    'export PATH="${PATH:-/usr/bin:/bin}${UV_TOOL_BIN_DIR:+:$UV_TOOL_BIN_DIR}'
+    "${XDG_BIN_HOME:+:$XDG_BIN_HOME}${XDG_DATA_HOME:+:$XDG_DATA_HOME/../bin}"
+    ':$HOME/.local/bin"; '
+)
+
+
+def _prepare(ssh: list[str], source: Path) -> str:
+    # rsync opens its own SSH session and needs the unmodified PATH.
+    # An older worker would read the header aloud before we noticed the missing manifest.
+    prepare = (
+        "command -v rsync >/dev/null || exit 10; "
+        + _WORKER_PATH
+        + "command -v nate_e2a >/dev/null || exit 11; "
+        "nate_e2a tts --help | grep -q -- --remote || exit 12; "
+    )
+    if source.suffix.lower() in {".epub", ".azw3", ".mobi", ".djvu"}:
+        prepare += "command -v ebook-convert >/dev/null || exit 13; "
+    prepare += "mktemp -d /tmp/nate_e2a.XXXXXXXXXXXX"
+    try:
+        stage = subprocess.check_output(ssh + [prepare], text=True).strip()
+    except subprocess.CalledProcessError as exc:
+        detail = {
+            10: "rsync is missing from the SSH PATH.",
+            11: "Cannot find nate_e2a on PATH or in the user bin directories. "
+            "Check 'uv tool dir --bin' on the worker.",
+            12: "The remote nate_e2a failed to start or does not support --remote.",
+            13: "Cannot find ebook-convert. Install Calibre on the worker or "
+            "run split-txt locally and send the .txt file.",
+            255: "SSH connection failed.",
+        }.get(exc.returncode, "Could not create the temporary directory.")
+        raise RemoteSetupError(f"Cannot prepare {ssh[-1]}. {detail}") from exc
+    if not re.fullmatch(r"/tmp/nate_e2a\.[A-Za-z0-9]{12}", stage):
+        raise ValueError("Unexpected remote temporary directory")
+    return stage
+
+
 def _verify(album: Path) -> None:
     index = album / "book.json"
     if not index.is_file():
@@ -54,7 +101,7 @@ def remote_tts(
     rm_linearization: bool,
 ) -> Path:
     if not re.fullmatch(r"(?:[\w.][\w.-]*@)?[\w.][\w.-]*", host):
-        raise ValueError(
+        raise RemoteHostError(
             "Use a host name or user@host. Configure ports in ~/.ssh/config."
         )
     if not source.is_file():
@@ -63,20 +110,7 @@ def remote_tts(
     parent.mkdir(parents=True, exist_ok=True)
     ssh = ["ssh", "--", host]
     rsync = ["rsync", "-r", "--protect-args", "--"]
-    # An older worker would read the header aloud before we noticed the missing manifest.
-    prepare = (
-        "command -v rsync >/dev/null && "
-        "nate_e2a tts --help | grep -q -- --remote && "
-        "mktemp -d /tmp/nate_e2a.XXXXXXXXXXXX"
-    )
-    try:
-        stage = subprocess.check_output(ssh + [prepare], text=True).strip()
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeError(
-            f"Cannot prepare {host}. Check SSH, rsync and the remote nate_e2a version on PATH."
-        ) from exc
-    if not re.fullmatch(r"/tmp/nate_e2a\.[A-Za-z0-9]{12}", stage):
-        raise ValueError("Unexpected remote temporary directory")
+    stage = _prepare(ssh, source)
 
     try:
         logger.info("Uploading {} to {}", source.name, host)
@@ -95,7 +129,7 @@ def remote_tts(
         if rm_linearization:
             command.append("--rm-linearization")
         # OpenSSH passes one command string to the remote login shell.
-        subprocess.run(ssh + [shlex.join(command)], check=True)
+        subprocess.run(ssh + [_WORKER_PATH + shlex.join(command)], check=True)
         logger.info("Retrieving audio from {}", host)
         with tempfile.TemporaryDirectory(dir=parent, prefix=".nate_e2a-") as local:
             subprocess.run(rsync + [f"{host}:{stage}/output/", local], check=True)
