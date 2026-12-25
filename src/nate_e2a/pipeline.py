@@ -7,10 +7,16 @@ Created on 2025-12-19T15:11:37-05:00
 from __future__ import annotations
 
 import datetime as dt
+import json
 import tempfile
+from dataclasses import asdict
 from collections.abc import Iterable, Iterator
 from pathlib import Path
+from uuid import uuid4
 
+from mutagen.mp3 import MP3
+
+from .book import BookInfo
 from .get_toc.toc_epub import get_toc_epub
 from .get_toc.toc_pdf import get_toc_pdf
 from .greedy_splitter import split_for_sylt
@@ -35,6 +41,7 @@ def _strip_control_chars(text: str) -> str:
     for ch in (sentence_char, pg_char, page_char):
         text = text.replace(ch, "")
     return text
+
 
 def synthesize_mp3_with_sylt(
     text: str,
@@ -85,12 +92,15 @@ def convert_text(
     artist: str,
     voice: PiperVoice,
     *,
+    book: BookInfo,
+    voice_name: str,
     no_metadata: bool = False,
     bitrate_kbps: int = 64,
 ) -> None:
     outdir = Path(outpath)
     outdir.mkdir(parents=True, exist_ok=True)
     out_text_parts: list[str] = []
+    tracks = []
     for item_num, track in enumerate(chunk_gen, start=1):
         text = _strip_control_chars(track.text)
         if text.strip() == "":
@@ -120,9 +130,28 @@ def convert_text(
         if not no_metadata:
             set_id3v2_tags_with_id3v2_cli(final_mp3, meta)
 
-        sylt_to_lrc(final_mp3, title=meta.title, artist=meta.artist)
+        lrc = sylt_to_lrc(final_mp3, title=meta.title, artist=meta.artist)
+        tracks.append({
+            "number": item_num,
+            "title": meta.title,
+            "mp3": final_mp3.name,
+            "lrc": lrc.name,
+            "duration_ms": round(MP3(final_mp3).info.length * 1000),
+        })
 
         out_text_parts.append(text + page_char + "\n")
 
     (outdir / "00-text.txt").write_text("".join(out_text_parts), encoding="utf-8")
-
+    manifest = {
+        "schema_version": 1,
+        "conversion_id": str(uuid4()),
+        **asdict(book),
+        "synthesized_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "voice": voice_name,
+        "track_count": len(tracks),
+        "duration_ms": sum(track["duration_ms"] for track in tracks),
+        "tracks": tracks,
+    }
+    (outdir / "book.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )

@@ -23,6 +23,7 @@ dependencies = [
     "piper-tts==1.2",
     "platformdirs>=4.10.0",
     "pymupdf>=1.27.2.3",
+    "pyyaml>=6.0.2",
     "pyqt5>=5.15.11",
     "python-poppler-qt5>=21.3.0",
     "requests>=2.34.2",

@@ -8,12 +8,12 @@ The default voice is Piper's `en_GB-alan-medium`. Model files are downloaded aut
 
 - Converts PDF, EPUB, TXT, AZW3, MOBI, and DJVU input
 - Uses ebook structure / table-of-contents information to split books into tracks
-- Synthesizes speech locally with Piper
+- Synthesizes speech with Piper locally or on an SSH host
 - Encodes 64 kbps MP3 files
 - Writes ID3 metadata and embedded synchronized lyrics (SYLT)
 - Writes matching `.lrc` lyric files for each track
 - Preserves the extracted book text as `00-text.txt`
-- Can extract/split text without running TTS
+- Carries editable bibliographic metadata from `split-txt` into `book.json`
 
 ## Requirements
 
@@ -23,7 +23,7 @@ The Python environment is managed with [uv](https://docs.astral.sh/uv/). The TTS
 
 - `ffmpeg` — required to encode MP3 files
 - `id3v2` — required to write track metadata
-- `ebook-convert` from Calibre — required for AZW3, MOBI, and DJVU input
+- `ebook-convert` from Calibre — required for EPUB, AZW3, MOBI, and DJVU input
 - `qpdf` — only required when using `--rm-linearization` with a PDF
 
 ## Installation
@@ -66,6 +66,40 @@ The first TTS run downloads the `en_GB-alan-medium` Piper model and its configur
 uv run nate_e2a split-txt book.epub
 ```
 
+### Edit the text before synthesis
+
+`split-txt` puts a short YAML header at the top of the UTF-8 file. For example, after running `nate_e2a split-txt Book.epub`, open `Book.txt` in your editor.
+
+```yaml
+---
+# nate_e2a
+title: The Roman Revolution
+author: Ronald Syme
+year: '1939'
+isbn: '9780192803207'
+source_filename: Book.epub
+---
+```
+
+Leave the marker and closing line in place. You can edit the values or ignore the header. Quote values containing a colon followed by a space or a literal comment. EPUB metadata comes from the book's Dublin Core fields. A PDF's creation year is only a hint and may differ from its publication year. Missing titles fall back to the original filename stem. Checksum-valid ISBNs can also come from the filename.
+
+The header stays out of speech, lyrics and `00-text.txt`. Existing plain text still works, including ordinary text with `---` separators. The edited input filename still determines the output directory, artist and album. The 📄 separators still control the numbered tracks. Repeating `split-txt` can overwrite the same text file.
+
+### Synthesize on another machine
+
+Install this version on both machines. The worker needs the normal synthesis tools and `nate_e2a` on the non-interactive SSH path. Both machines need rsync with support for `--protect-args`. Configure the host in `~/.ssh/config` if needed.
+
+```bash
+ssh tts-host 'nate_e2a tts --help'
+uv run nate_e2a tts Book.txt --remote tts-host
+```
+
+Replace `tts-host` with an SSH alias or `user@hostname`. The worker's help should show `--remote`. If you use a project virtual environment on the worker, make its `nate_e2a` command available to non-interactive SSH sessions.
+
+The command copies the input into a private temporary directory, streams progress, downloads the album and checks the track list and files before publishing it locally. The usual `--outpath` selects a **local** output parent. For example, add `--voice joe --outpath ~/Audiobooks` to choose a voice and destination. The worker needs enough space in `/tmp` for the input and output. It keeps its voice cache. The command attempts to remove staging files on success and failure.
+
+Omit `--remote` to run locally.
+
 For command-specific options:
 
 ```bash
@@ -92,10 +126,13 @@ BookName/
 ├── 000002.mp3
 ├── 000002.lrc
 ├── ...
-└── 00-text.txt
+├── 00-text.txt
+└── book.json
 ```
 
 The MP3 files also contain ID3 metadata and embedded sentence-level synchronized lyrics.
+
+`book.json` records the five header fields, schema version, unique conversion ID, UTC synthesis timestamp, voice, track count and total duration in milliseconds. Each track records its actual number, title, relative MP3 and LRC filenames, and duration in milliseconds. Empty pages may cause gaps in the numbering. The conversion ID identifies a single run, so making another copy of the same book produces a new ID.
 
 ## Development
 

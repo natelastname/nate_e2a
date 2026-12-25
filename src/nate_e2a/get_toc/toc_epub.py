@@ -103,8 +103,7 @@ def _epub_by_fname(args: RunArgs, book: ebooklib_epub.EpubBook) -> Iterator[tupl
             yield name, text
 
 
-def _epub_html_items(args: RunArgs) -> Iterator[tuple[str, bytes | str]]:
-    book = ebooklib_epub.read_epub(args.infile, options={"ignore_ncx": True})
+def _epub_html_items(book: ebooklib_epub.EpubBook) -> Iterator[tuple[str, bytes | str]]:
 
     items = book.get_items_of_type(ebooklib.ITEM_DOCUMENT)
     html_items = {item.get_id(): item for item in items}
@@ -128,10 +127,11 @@ def html_str_to_text(html: str) -> str:
         fp.flush()
         return ebookconvert_to_text(fp.name)
 
-def get_toc_epub(args: RunArgs):
+def get_toc_epub(args: RunArgs, book: ebooklib_epub.EpubBook | None = None):
     logger.info("Getting TOC of epub: %s", args.infile)
-    book = ebooklib_epub.read_epub(args.infile)
-    iterator = _epub_html_items(args)
+    if book is None:
+        book = ebooklib_epub.read_epub(args.infile, options={"ignore_ncx": True})
+    iterator = _epub_html_items(book)
     #iterator = _epub_by_fname(args, book)
     #iterator = _epub_by_title(args, book)
 
