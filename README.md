@@ -87,14 +87,15 @@ The header stays out of speech, lyrics and `00-text.txt`. Existing plain text st
 
 ### Synthesize on another machine
 
-Install this version on both machines. The worker needs the normal synthesis tools and `nate_e2a` on the non-interactive SSH path. Both machines need rsync with support for `--protect-args`. Configure the host in `~/.ssh/config` if needed.
+Install a version with `--remote` on both machines. Both need rsync with support for `--protect-args`, and the worker needs `ffmpeg` and `id3v2`. Use an SSH alias or `user@hostname`. Configure any custom port in `~/.ssh/config`.
 
 ```bash
-ssh tts-host 'nate_e2a tts --help'
-uv run nate_e2a tts Book.txt --remote tts-host
+nate_e2a tts Book.txt --remote user@tts-host --outpath ~/Audiobooks
 ```
 
-Replace `tts-host` with an SSH alias or `user@hostname`. The worker's help should show `--remote`. If you use a project virtual environment on the worker, make its `nate_e2a` command available to non-interactive SSH sessions.
+An editable `uv tool install --editable .` works even when a non-interactive SSH session omits `~/.local/bin`. The client checks the worker's existing `PATH` first, then user bin directories including `~/.local/bin`. Custom uv and XDG settings need to be visible to the SSH session. To check a default uv install, run `ssh user@tts-host '"$HOME/.local/bin/nate_e2a" tts --help'` and look for `--remote`.
+
+For EPUB, AZW3, MOBI and DJVU files, the worker needs Calibre's `ebook-convert`. If only your local machine has Calibre, run `nate_e2a split-txt Book.epub` locally, edit the resulting text if desired, then send `Book.txt` as above. Text input requires no Calibre on the worker.
 
 The command copies the input into a private temporary directory, streams progress, downloads the album and checks the track list and files before publishing it locally. The usual `--outpath` selects a **local** output parent. For example, add `--voice joe --outpath ~/Audiobooks` to choose a voice and destination. The worker needs enough space in `/tmp` for the input and output. It keeps its voice cache. The command attempts to remove staging files on success and failure.
 

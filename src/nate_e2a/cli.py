@@ -22,7 +22,7 @@ from .get_model import DEFAULT_VOICE, load_piper_voice
 from .get_toc import get_toc_epub, get_toc_pdf, get_toc_txt
 from .outpath_generator import gen_outpath
 from .pipeline import convert_text
-from .remote import remote_tts
+from .remote import RemoteHostError, RemoteSetupError, remote_tts
 from .types import RunArgs, RunMode, TOCStrat, page_char
 
 # --------------------------- subprocess utils ---------------------------
@@ -176,6 +176,7 @@ def split_txt(
 
 @argh.arg("-r", "--rm-linearization")
 @argh.arg("--remote", help="Synthesize over SSH on HOST and download the album")
+@argh.wrap_errors([RemoteHostError, RemoteSetupError], processor=str)
 def tts(
     infile: str,
     *,

@@ -24,18 +24,61 @@ def test_remote_rejects_options_and_untrusted_temp_paths(monkeypatch, tmp_path):
         cli.tts(str(txt), remote="tts-host")
 
 
-def test_incompatible_worker_stops_before_upload(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [(10, "rsync"), (11, "uv tool dir --bin"), (12, "remote nate_e2a"), (255, "SSH")],
+)
+def test_worker_setup_stops_before_upload(monkeypatch, tmp_path, status, message):
     src = tmp_path / "Book.txt"
     src.touch()
 
     def incompatible(argv, text):
         assert "--help" in argv[-1] and "--remote" in argv[-1]
-        raise subprocess.CalledProcessError(1, argv)
+        raise subprocess.CalledProcessError(status, argv)
 
     monkeypatch.setattr(subprocess, "check_output", incompatible)
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("uploaded"))
-    with pytest.raises(RuntimeError, match="remote nate_e2a"):
+    with pytest.raises(RuntimeError, match=message):
         cli.tts(str(src), remote="tts-host")
+
+
+@pytest.mark.parametrize("suffix", [".EPUB", ".azw3", ".mobi", ".djvu"])
+def test_cli_missing_calibre_before_upload(tmp_path, monkeypatch, suffix):
+    # Run the actual setup command with a worker that only has the uv launcher.
+    src = tmp_path / ("Sample" + suffix)
+    src.touch()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "grep").symlink_to(shutil.which("grep"))
+    (bindir / "rsync").symlink_to("/bin/false")
+    ssh = bindir / "ssh"
+    ssh.write_text('#!/bin/sh\nexec /bin/sh -c "$3"\n')
+    worker = tmp_path / ".local" / "bin" / "nate_e2a"
+    worker.parent.mkdir(parents=True)
+    worker.write_text("#!/bin/sh\necho --remote\n")
+    for path in (ssh, worker):
+        path.chmod(0o700)
+    for var in ("UV_TOOL_BIN_DIR", "XDG_BIN_HOME", "XDG_DATA_HOME"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from nate_e2a.cli import e2a_cli; e2a_cli()",
+            "tts",
+            str(src),
+            "--remote",
+            "user@host",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    message = result.stderr
+    assert "user@host" in message and "ebook-convert" in message
+    assert "split-txt" in message and "Traceback" not in message
 
 
 @pytest.mark.parametrize("failure", ["synthesis", "transfer", "missing", "duplicate"])
@@ -74,7 +117,10 @@ def test_remote_failure_never_publishes_an_album(tmp_path, monkeypatch, failure)
 
 
 @pytest.mark.skipif(not shutil.which("rsync"), reason="requires rsync")
-def test_remote_roundtrip(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "location", ["PATH", "home", "UV_TOOL_BIN_DIR", "XDG_BIN_HOME", "XDG_DATA_HOME"]
+)
+def test_remote_roundtrip(tmp_path, monkeypatch, location):
     """Real rsync client/server, local shell stand-in for SSH, no network or voice."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -86,7 +132,29 @@ def test_remote_roundtrip(tmp_path, monkeypatch):
         "shift\n"
         'exec sh -c "$*"\n'
     )
-    worker = bindir / "nate_e2a"
+    # Noninteractive SSH often omits the uv tool directory. Keep the real
+    # checkout and local virtual environment off the simulated worker PATH.
+    home = tmp_path / "worker home"
+    user_bin = home / ".local" / "bin"
+    user_bin.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    for var in ("UV_TOOL_BIN_DIR", "XDG_BIN_HOME", "XDG_DATA_HOME"):
+        monkeypatch.delenv(var, raising=False)
+    if location == "PATH":
+        worker = bindir / "nate_e2a"
+    elif location == "home":
+        worker = user_bin / "nate_e2a"
+    else:
+        custom = home / "tool prefix" / "bin"
+        custom.mkdir(parents=True)
+        target = custom.parent / "share" if location == "XDG_DATA_HOME" else custom
+        target.mkdir(exist_ok=True)
+        monkeypatch.setenv(location, str(target))
+        worker = custom / "nate_e2a"
+    if worker.parent != user_bin:
+        other = user_bin / "nate_e2a"
+        other.write_text("#!/bin/sh\nexit 42\n")
+        other.chmod(0o700)
     worker.write_text(
         "#!/bin/sh\nexec " + shlex.quote(sys.executable) + " - \"$@\" <<'PY'\n"
         "import json, sys\n"
@@ -106,7 +174,10 @@ def test_remote_roundtrip(tmp_path, monkeypatch):
     )
     for path in (ssh, worker):
         path.chmod(0o700)
-    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
+    rsync = shutil.which("rsync")
+    assert rsync
+    (bindir / "rsync").symlink_to(rsync)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.defpath)
     monkeypatch.setenv("RSYNC_RSH", "ssh")
     monkeypatch.setattr(
         cli, "load_piper_voice", lambda _: pytest.fail("loaded locally")
